@@ -1,100 +1,73 @@
 <div align="center">
 
-# MeshDex
+<img src="assets/logo.webp" alt="MeshDex" width="660">
 
 **Discover. Preview. Print.**
 
 A local-first 3D model library for Windows.
 
+![Version](https://img.shields.io/badge/version-0.1.0-168be8?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Windows-2563eb?style=flat-square)
 ![Python](https://img.shields.io/badge/Python-3.12-3776ab?style=flat-square)
-![Format](https://img.shields.io/badge/format-STL-818cf8?style=flat-square)
+![Build](https://github.com/ATOMNFT/MeshDex/actions/workflows/windows-build.yml/badge.svg?branch=dev)
 ![License](https://img.shields.io/github/license/ATOMNFT/MeshDex?style=flat-square)
 
-[Getting started](#getting-started) · [Features](#features) · [Roadmap](#roadmap) · [Issues](https://github.com/ATOMNFT/MeshDex/issues)
+[Features](#features) · [Getting started](#getting-started) · [Roadmap](#roadmap)
 
 </div>
 
----
+## Preview
 
-## Overview
-
-MeshDex brings scattered STL files together in one searchable library without moving or modifying the original models. Index folders across your PC, external drives and accessible network locations, inspect models in an interactive 3D viewport, and launch your preferred slicer directly.
+![MeshDex showing an indexed STL library and interactive model preview](assets/screenshot.webp)
 
 ## Features
 
 | Library | 3D viewer |
-| :--- | :--- |
-| Multiple saved scan locations | Interactive rotation, zoom and pan |
-| Recursive STL discovery | Solid and wireframe modes |
-| Background scanning and cancellation | Model dimensions and triangle counts |
-| Filename and path search | Vertex counts and camera reset |
-| Persistent local SQLite index | Open in Slicer and Windows Explorer |
+| --- | --- |
+| Multiple saved scan locations | Rotate, pan and zoom |
+| Recursive STL indexing | Solid and wireframe modes |
+| Background scanning and cancellation | Reset camera view |
+| Filename and path search | Dimensions and mesh counts |
+| Persistent SQLite index | Malformed STL error handling |
+| Show in Explorer | Open in Slicer |
+
+MeshDex indexes files in place. It does not move, rename or delete original models.
 
 ## Getting started
 
-The initial v0.1.0 source build was tested by the project owner on Windows. The branded MeshDex source and packaged executable are being prepared; no downloadable executable is published yet.
-
-Once the source files are present, install 64-bit Python 3.12 with the Python launcher, clone the repository, and run:
+Install 64-bit Python 3.12 with the Python launcher, then run:
 
 ```powershell
-git clone https://github.com/ATOMNFT/MeshDex.git
+git clone -b dev https://github.com/ATOMNFT/MeshDex.git
 cd MeshDex
-git switch dev
 .\run.bat
 ```
 
-The launcher installs dependencies into a local virtual environment.
+Add folders, scan your library, select a model and configure your preferred slicer executable. The slicer must accept a model path as a command-line argument.
 
-### Using MeshDex
-
-1. Add one or more non-overlapping folders or drives.
-2. Select **Scan all locations** to discover STL files.
-3. Search the library and select a model to preview.
-4. Configure your slicer executable in **Slicer settings**.
-5. Select **Open in Slicer** to launch the original file.
-
-Slicer support depends on whether the installed executable accepts a model path as a positional argument.
-
-## Privacy and file safety
-
-All indexing and rendering are local. MeshDex does not move, rename or delete your models. Removing a scan location removes its index entries only. No cloud account is required.
+To build a standalone Windows distribution, run `build.bat`. Keep the entire `dist/MeshDex` directory together. Automated build artifacts are available from successful [Windows build runs](https://github.com/ATOMNFT/MeshDex/actions/workflows/windows-build.yml).
 
 ## Development
 
-Built with Python, PySide6, VTK and SQLite.
-
-| Branch | Purpose |
-| :--- | :--- |
-| `main` | Reviewed, stable releases |
-| `dev` | Ongoing development and testing |
-
-Changes are reviewed through pull requests from development to main. Keep the dev branch after merging.
-
-## Roadmap
-
-| Version | Focus |
-| :--- | :--- |
-| v0.1.0 | STL indexing, viewer and slicer integration |
-| v0.2.0 | Thumbnails, grid view, favorites and tags |
-| v0.3.0 | Duplicate detection and folder monitoring |
-| v0.4.0 | Mesh analysis and print history |
-| v0.5.0 | Additional 3D formats |
-
-Future features are planned, not currently implemented.
+Built with Python, PySide6, VTK and SQLite. `main` is for stable releases; `dev` is the permanent development branch. Changes are reviewed via pull requests before release.
 
 ## Known limitations
 
-STL files do not encode measurement units; dimensions are displayed in file units. Large meshes or libraries may slow the UI. Network scans depend on operating-system I/O. Windows graphics and packaged executable compatibility require testing.
+STL files do not specify measurement units. Large models may slow the UI. Network scans depend on filesystem availability. Malformed models are rejected, not repaired. The packaged Windows executable requires runtime validation. Existing settings and database identifiers retain the legacy STLVault name for compatibility.
+
+## Roadmap
+
+| Version | Planned focus |
+| --- | --- |
+| v0.1.0 | STL library, viewer and slicer integration |
+| v0.2.0 | Thumbnails, grid view, favorites and tags |
+| v0.3.0 | Duplicate detection and folder monitoring |
+| v0.4.0 | Mesh analysis and print history |
+| v0.5.0 | Additional model formats |
 
 ## License
 
 See [LICENSE](LICENSE).
 
 ---
-
-<div align="center">
-
-Developed by <a href="https://github.com/ATOMNFT">ATOMNFT</a>.
-
-</div>
+<div align="center">Developed by <a href="https://github.com/ATOMNFT">ATOMNFT</a>.</div>

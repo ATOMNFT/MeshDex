@@ -1,0 +1,31 @@
+name: Windows build
+on:
+  push:
+    branches: [dev, main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt pyinstaller
+      - name: Validate syntax
+        run: python -m py_compile app.py
+      - name: Build executable
+        run: python -m PyInstaller --noconfirm --clean --onedir --windowed --name MeshDex --icon assets/meshdex.ico --collect-all vtkmodules app.py
+      - name: Package Windows build
+        run: Compress-Archive -Path dist/MeshDex -DestinationPath MeshDex-Windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MeshDex-Windows-x64
+          path: MeshDex-Windows-x64.zip
+          if-no-files-found: error
