@@ -24,8 +24,36 @@ jobs:
         run: python -m PyInstaller --noconfirm --clean --onedir --windowed --name MeshDex --icon assets/meshdex.ico --collect-all vtkmodules app.py
       - name: Package Windows build
         run: Compress-Archive -Path dist/MeshDex -DestinationPath MeshDex-Windows-x64.zip
+      - name: Generate SHA-256 checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash MeshDex-Windows-x64.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  MeshDex-Windows-x64.zip" | Set-Content -Encoding ascii MeshDex-Windows-x64.zip.sha256
       - uses: actions/upload-artifact@v4
         with:
           name: MeshDex-Windows-x64
-          path: MeshDex-Windows-x64.zip
+          path: |
+            MeshDex-Windows-x64.zip
+            MeshDex-Windows-x64.zip.sha256
           if-no-files-found: error
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify release tag belongs to main
+        run: git merge-base --is-ancestor HEAD origin/main
+      - uses: actions/download-artifact@v4
+        with:
+          name: MeshDex-Windows-x64
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$RELEASE_TAG" --verify-tag --title "MeshDex $RELEASE_TAG" --generate-notes MeshDex-Windows-x64.zip MeshDex-Windows-x64.zip.sha256
