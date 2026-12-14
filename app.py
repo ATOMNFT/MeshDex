@@ -12,12 +12,14 @@ import thumbnail_engine as thumbs
 if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--thumbnail-worker":
     thumbs.worker_loop(sys.argv[2])
     sys.exit(0)
-from PySide6.QtCore import Qt, QThread, Signal, QSettings, QTimer, QProcess
+from PySide6.QtCore import Qt, QThread, Signal, QSettings, QTimer, QProcess, QItemSelectionModel
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
     QHBoxLayout, QLabel, QPushButton, QFileDialog, QListWidget, QLineEdit,
     QTableWidget, QTableWidgetItem, QHeaderView, QSplitter, QMessageBox,
-    QAbstractItemView, QProgressBar)
+    QAbstractItemView, QProgressBar, QListView, QStackedWidget, QSlider, QButtonGroup)
+from gallery import (GalleryModel, PreviewCache, CardDelegate, configure_view,
+                     PATH_ROLE, thumbnail_size, view_mode, MIN_SIZE, MAX_SIZE)
 from vtkmodules.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor
 from vtkmodules.vtkRenderingCore import vtkRenderer, vtkActor, vtkPolyDataMapper
 from vtkmodules.vtkIOGeometry import vtkSTLReader
@@ -120,7 +122,7 @@ class Window(QMainWindow):
         self.cancel = QPushButton('Cancel scan'); self.cancel.setEnabled(False); self.cancel.clicked.connect(self.cancel_scan); l.addWidget(self.cancel); split.addWidget(left)
         middle = QWidget(); m = QVBoxLayout(middle); self.search = QLineEdit(); self.search.setPlaceholderText('Search file names or paths…'); m.addWidget(self.search)
         self.timer = QTimer(self); self.timer.setSingleShot(True); self.timer.setInterval(180); self.timer.timeout.connect(self.refresh); self.search.textChanged.connect(lambda _: self.timer.start())
-        self.table = QTableWidget(0,3); self.table.setHorizontalHeaderLabels(['Model','Size','Location']); self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows); self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection); self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers); self.table.verticalHeader().hide(); self.table.horizontalHeader().setSectionResizeMode(0,QHeaderView.ResizeMode.Stretch); self.table.horizontalHeader().setSectionResizeMode(2,QHeaderView.ResizeMode.Stretch); self.table.itemSelectionChanged.connect(self.select_model); m.addWidget(self.table); split.addWidget(middle)
+        self.table = QTableWidget(0,3); self.table.setHorizontalHeaderLabels(['Model','Size','Location']); self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows); self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection); self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers); self.table.verticalHeader().hide(); self.table.horizontalHeader().setSectionResizeMode(0,QHeaderView.ResizeMode.Stretch); self.table.horizontalHeader().setSectionResizeMode(2,QHeaderView.ResizeMode.Stretch); self.table.itemSelectionChanged.connect(self.select_model); self.setup_gallery(m); split.addWidget(middle)
         right = QWidget(); r = QVBoxLayout(right); self.model = QLabel('Select a model'); self.model.setWordWrap(True); r.addWidget(self.model)
         self.vtk = QVTKRenderWindowInteractor(right); r.addWidget(self.vtk,1); self.renderer = vtkRenderer(); self.renderer.SetBackground(0.075,0.095,0.13); self.vtk.GetRenderWindow().AddRenderer(self.renderer); self.vtk.SetInteractorStyle(vtkInteractorStyleTrackballCamera()); self.vtk.Initialize()
         controls = QHBoxLayout(); reset = QPushButton('Reset view'); reset.clicked.connect(self.reset_view); controls.addWidget(reset); self.wire = QPushButton('Wireframe'); self.wire.setCheckable(True); self.wire.toggled.connect(self.wireframe); controls.addWidget(self.wire); r.addLayout(controls)
@@ -131,8 +133,119 @@ class Window(QMainWindow):
         self.setup_thumbnail_engine(m)
         self.load_locations(); self.refresh()
         QTimer.singleShot(0,self.start_thumbnail_worker)
+    def setup_gallery(self, layout):
+        self.syncing_selection = False
+        self.table_positions = {}
+        self.gallery_mode = view_mode(self.settings.value('library/view','grid'))
+        size = thumbnail_size(self.settings.value('library/thumb_size',144))
+        toolbar = QHBoxLayout()
+        self.grid_button = QPushButton('Grid')
+        self.list_button = QPushButton('List')
+        self.view_group = QButtonGroup(self)
+        self.view_group.setExclusive(True)
+        for button, mode in ((self.grid_button,'grid'),(self.list_button,'list')):
+            button.setCheckable(True)
+            self.view_group.addButton(button)
+            button.clicked.connect(lambda checked, selected=mode: self.set_library_view(selected))
+            toolbar.addWidget(button)
+        toolbar.addStretch(1)
+        self.size_label = QLabel(f'{size} px')
+        self.size_label.setToolTip('Gallery thumbnail size')
+        toolbar.addWidget(self.size_label)
+        self.size_slider = QSlider(Qt.Orientation.Horizontal)
+        self.size_slider.setRange(MIN_SIZE,MAX_SIZE)
+        self.size_slider.setSingleStep(16)
+        self.size_slider.setPageStep(32)
+        self.size_slider.setFixedWidth(110)
+        self.size_slider.setValue(size)
+        self.size_slider.setToolTip('Adjust thumbnail size')
+        self.size_slider.setAccessibleName('Thumbnail size')
+        toolbar.addWidget(self.size_slider)
+        layout.addLayout(toolbar)
+        self.library_stack = QStackedWidget()
+        self.gallery = QListView()
+        self.gallery.setObjectName('gallery')
+        self.gallery.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.gallery.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.gallery.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.gallery.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.gallery_model = GalleryModel(self.gallery)
+        self.gallery.setModel(self.gallery_model)
+        # Dedicated read connection prevents a busy scanner from blocking painting.
+        self.gallery_db = sqlite3.connect(DB,timeout=.02)
+        self.gallery_cache = PreviewCache(self.gallery_db)
+        self.gallery_delegate = CardDelegate(self.gallery_cache,size,self.gallery)
+        configure_view(self.gallery,self.gallery_delegate)
+        self.gallery.selectionModel().currentChanged.connect(self.gallery_selected)
+        self.library_stack.addWidget(self.gallery)
+        self.library_stack.addWidget(self.table)
+        layout.addWidget(self.library_stack,1)
+        self.size_slider.valueChanged.connect(self.change_thumbnail_size)
+        self.set_library_view(self.gallery_mode)
+
+    def set_library_view(self, mode):
+        self.gallery_mode = view_mode(mode)
+        grid = self.gallery_mode == 'grid'
+        self.library_stack.setCurrentWidget(self.gallery if grid else self.table)
+        self.grid_button.setChecked(grid)
+        self.list_button.setChecked(not grid)
+        self.size_slider.setEnabled(grid)
+        self.size_label.setEnabled(grid)
+        self.settings.setValue('library/view',self.gallery_mode)
+        if self.path:
+            self.sync_library_selection(self.path)
+            if grid:
+                idx = self.gallery_model.index_for(self.path)
+                if idx.isValid():
+                    self.gallery.scrollTo(idx)
+            else:
+                row = self.table_positions.get(self.path)
+                if row is not None:
+                    self.table.scrollToItem(self.table.item(row,0))
+        if grid:
+            self.gallery.viewport().update()
+
+    def change_thumbnail_size(self, value):
+        size = thumbnail_size(value)
+        self.gallery_delegate.thumb_size = size
+        self.gallery.setGridSize(self.gallery_delegate.card_size())
+        self.gallery.doItemsLayout()
+        self.size_label.setText(f'{size} px')
+        self.settings.setValue('library/thumb_size',size)
+        if self.path:
+            idx = self.gallery_model.index_for(self.path)
+            if idx.isValid():
+                self.gallery.scrollTo(idx)
+        self.gallery.viewport().update()
+
+    def sync_library_selection(self, path):
+        self.syncing_selection = True
+        try:
+            idx = self.gallery_model.index_for(path)
+            selection = self.gallery.selectionModel()
+            if idx.isValid():
+                selection.setCurrentIndex(idx,QItemSelectionModel.SelectionFlag.ClearAndSelect)
+            else:
+                selection.clear()
+            row = self.table_positions.get(path)
+            if row is not None:
+                self.table.selectRow(row)
+            else:
+                self.table.clearSelection()
+        finally:
+            self.syncing_selection = False
+
+    def gallery_selected(self, current, previous):
+        if self.syncing_selection or self.gallery_mode != 'grid':
+            return
+        if current.isValid():
+            path = current.data(PATH_ROLE)
+            if path != self.path:
+                self.sync_library_selection(path)
+                self.load_model(path)
+
     def setup_thumbnail_engine(self, layout):
-        # Phase 1 diagnostic controls; the visual gallery comes in Phase 2.
+        # Preserve worker controls and selected-model diagnostic preview.
         self.thumb_paused = False
         self.thumb_closing = False
         self.thumb_error = ''
@@ -147,7 +260,7 @@ class Window(QMainWindow):
         self.thumb_image.setStyleSheet('background:#131821;border:1px solid #344154;border-radius:5px')
         row.addWidget(self.thumb_image)
         info = QVBoxLayout()
-        info.addWidget(QLabel('THUMBNAIL CACHE · PHASE 1'))
+        info.addWidget(QLabel('THUMBNAIL CACHE'))
         self.thumb_status = QLabel('Starting background worker…')
         self.thumb_status.setWordWrap(True)
         info.addWidget(self.thumb_status)
@@ -226,6 +339,8 @@ class Window(QMainWindow):
             else:
                 self.thumb_status.setToolTip('')
             self.update_thumbnail_preview()
+            if self.gallery_mode == 'grid':
+                self.gallery.viewport().update()
         except sqlite3.OperationalError:
             self.thumb_status.setText('Thumbnail cache busy; retrying…')
 
@@ -284,19 +399,49 @@ class Window(QMainWindow):
         for b in (self.add,self.remove,self.scan): b.setEnabled(True)
         self.cancel.setEnabled(False); self.busy.hide(); self.worker.deleteLater(); self.worker = None
     def refresh(self):
-        q = self.search.text().strip().lower(); rows = self.db.execute('SELECT path,size FROM models WHERE instr(lower(path),?)>0 ORDER BY path',(q,)).fetchall()
-        self.table.blockSignals(True); self.table.setRowCount(len(rows))
-        for i,(path,size) in enumerate(rows):
-            for j,value in enumerate((os.path.basename(path), f'{size/1048576:.2f} MB', os.path.dirname(path))):
-                item=QTableWidgetItem(value); item.setToolTip(path); item.setData(Qt.ItemDataRole.UserRole,path); self.table.setItem(i,j,item)
-        self.table.clearSelection(); self.table.blockSignals(False); self.clear_model(); self.status.setText(f'{len(rows):,} models shown')
+        q = self.search.text().strip().lower()
+        rows = self.db.execute('SELECT path,size FROM models WHERE instr(lower(path),?)>0 ORDER BY path',(q,)).fetchall()
+        # Preserve an existing selection when switching filters or rescanning.
+        previous = self.path
+        self.syncing_selection = True
+        self.table.blockSignals(True)
+        try:
+            self.gallery_cache.clear()
+            self.gallery_model.replace(rows)
+            self.table_positions = {path:i for i,(path,size) in enumerate(rows)}
+            self.table.setRowCount(len(rows))
+            for i,(path,size) in enumerate(rows):
+                for j,value in enumerate((os.path.basename(path),f'{size/1048576:.2f} MB',os.path.dirname(path))):
+                    item=QTableWidgetItem(value)
+                    item.setToolTip(path)
+                    item.setData(Qt.ItemDataRole.UserRole,path)
+                    self.table.setItem(i,j,item)
+            self.table.clearSelection()
+        finally:
+            self.table.blockSignals(False)
+            self.syncing_selection = False
+        if previous in self.table_positions:
+            self.sync_library_selection(previous)
+            self.load_model(previous)
+        else:
+            self.clear_model()
+        self.status.setText(f'{len(rows):,} models shown')
+        self.gallery.viewport().update()
     def clear_model(self):
         self.thumb_key=None; self.thumb_image.clear(); self.thumb_image.setText('No preview'); self.thumb_selected.setText('Select a model to inspect its cached thumbnail.')
         self.path=None; self.actor=None; self.renderer.RemoveAllViewProps(); self.vtk.GetRenderWindow().Render(); self.model.setText('Select a model'); self.details.clear(); self.open.setEnabled(False); self.reveal.setEnabled(False)
     def select_model(self):
+        if self.syncing_selection or self.gallery_mode != 'list':
+            return
         items=self.table.selectedItems()
         if not items: return
-        path=items[0].data(Qt.ItemDataRole.UserRole); self.clear_model(); self.path=path; self.model.setText(os.path.basename(path)); self.reveal.setEnabled(os.path.isfile(path)); self.open.setEnabled(os.path.isfile(path))
+        path=items[0].data(Qt.ItemDataRole.UserRole)
+        if path != self.path:
+            self.sync_library_selection(path)
+            self.load_model(path)
+
+    def load_model(self,path):
+        self.clear_model(); self.path=path; self.model.setText(os.path.basename(path)); self.reveal.setEnabled(os.path.isfile(path)); self.open.setEnabled(os.path.isfile(path))
         self.prioritize_thumbnail(path); self.update_thumbnail_preview()
         if not os.path.isfile(path): self.details.setText('File unavailable. Reconnect its drive or rescan.'); return
         try:
@@ -351,9 +496,10 @@ class Window(QMainWindow):
         if self.worker and self.worker.isRunning():
             self.worker.stop.set(); event.ignore(); self.status.setText('Canceling scan; close again when it finishes.'); return
         self.thumb_closing=True; self.thumb_timer.stop(); self.stop_thumbnail_worker()
+        self.gallery_cache.clear(); self.gallery_db.close()
         self.vtk.Finalize(); self.db.close(); event.accept()
 
 
-STYLE='''QWidget { background:#141922; color:#e3e9f2; font-size:13px; } QPushButton { background:#252e3c; border:1px solid #38465a; border-radius:6px; padding:8px; } QPushButton:hover { background:#34445a; } QPushButton:disabled { color:#697688; } QPushButton#primary { background:#2368ad; color:white; font-weight:bold; } QLineEdit,QListWidget,QTableWidget { background:#1b2330; border:1px solid #344154; border-radius:5px; padding:5px; selection-background-color:#315c8a; } QHeaderView::section { background:#252e3c; padding:7px; border:0; } QSplitter::handle { background:#344154; }'''
+STYLE='''QWidget { background:#141922; color:#e3e9f2; font-size:13px; } QPushButton { background:#252e3c; border:1px solid #38465a; border-radius:6px; padding:8px; } QPushButton:hover { background:#34445a; } QPushButton:disabled { color:#697688; } QPushButton#primary { background:#2368ad; color:white; font-weight:bold; } QLineEdit,QListWidget,QTableWidget { background:#1b2330; border:1px solid #344154; border-radius:5px; padding:5px; selection-background-color:#315c8a; } QListView#gallery { background:#141922; border:1px solid #344154; border-radius:5px; } QPushButton:checked { background:#315c8a; border:1px solid #65b5ff; } QHeaderView::section { background:#252e3c; padding:7px; border:0; } QSplitter::handle { background:#344154; }'''
 if __name__=='__main__':
     app=QApplication(sys.argv); app.setStyle('Fusion'); app.setStyleSheet(STYLE); window=Window(); window.show(); sys.exit(app.exec())
