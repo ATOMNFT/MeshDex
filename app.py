@@ -1,4 +1,4 @@
-"""MeshDex v0.1.0 — local, read-only STL library."""
+"""MeshDex v0.2.0-dev — local, read-only STL library."""
 import os
 import sys
 import sqlite3
@@ -6,7 +6,14 @@ import subprocess
 import threading
 import struct
 from pathlib import Path
-from PySide6.QtCore import Qt, QThread, Signal, QSettings, QTimer
+import thumbnail_engine as thumbs
+
+# Worker dispatch precedes Qt/VTK imports, including in frozen builds.
+if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--thumbnail-worker":
+    thumbs.worker_loop(sys.argv[2])
+    sys.exit(0)
+from PySide6.QtCore import Qt, QThread, Signal, QSettings, QTimer, QProcess
+from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
     QHBoxLayout, QLabel, QPushButton, QFileDialog, QListWidget, QLineEdit,
     QTableWidget, QTableWidgetItem, QHeaderView, QSplitter, QMessageBox,
@@ -17,7 +24,7 @@ from vtkmodules.vtkIOGeometry import vtkSTLReader
 from vtkmodules.vtkInteractionStyle import vtkInteractorStyleTrackballCamera
 import vtkmodules.vtkRenderingOpenGL2
 
-VERSION = '0.1.0'
+VERSION = '0.2.0-dev'
 DATA = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'STLVault'
 DATA.mkdir(parents=True, exist_ok=True)
 DB = DATA / 'library.sqlite3'
@@ -28,6 +35,7 @@ def connect():
     db.execute('PRAGMA journal_mode=WAL')
     db.execute('CREATE TABLE IF NOT EXISTS locations(path TEXT PRIMARY KEY)')
     db.execute('CREATE TABLE IF NOT EXISTS models(path TEXT PRIMARY KEY, root TEXT NOT NULL, size INTEGER, mtime REAL)')
+    thumbs.migrate(db)
     db.commit()
     return db
 
@@ -120,7 +128,133 @@ class Window(QMainWindow):
         self.open = QPushButton('Open in Slicer'); self.open.setObjectName('primary'); self.open.setEnabled(False); self.open.clicked.connect(self.open_slicer); r.addWidget(self.open)
         self.reveal = QPushButton('Show in Explorer'); self.reveal.setEnabled(False); self.reveal.clicked.connect(self.show_file); r.addWidget(self.reveal); split.addWidget(right); split.setSizes([230,540,570])
         self.status = QLabel('Ready'); layout.addWidget(self.status); self.busy = QProgressBar(); self.busy.setRange(0,0); self.busy.hide(); layout.addWidget(self.busy)
+        self.setup_thumbnail_engine(m)
         self.load_locations(); self.refresh()
+        QTimer.singleShot(0,self.start_thumbnail_worker)
+    def setup_thumbnail_engine(self, layout):
+        # Phase 1 diagnostic controls; the visual gallery comes in Phase 2.
+        self.thumb_paused = False
+        self.thumb_closing = False
+        self.thumb_error = ''
+        self.thumb_key = None
+        self.thumb_process = QProcess(self)
+        self.thumb_process.finished.connect(self.thumbnail_worker_finished)
+        self.thumb_process.errorOccurred.connect(self.thumbnail_worker_error)
+        row = QHBoxLayout()
+        self.thumb_image = QLabel('No preview')
+        self.thumb_image.setFixedSize(96,96)
+        self.thumb_image.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.thumb_image.setStyleSheet('background:#131821;border:1px solid #344154;border-radius:5px')
+        row.addWidget(self.thumb_image)
+        info = QVBoxLayout()
+        info.addWidget(QLabel('THUMBNAIL CACHE · PHASE 1'))
+        self.thumb_status = QLabel('Starting background worker…')
+        self.thumb_status.setWordWrap(True)
+        info.addWidget(self.thumb_status)
+        self.thumb_selected = QLabel('Select a model to inspect its cached thumbnail.')
+        self.thumb_selected.setWordWrap(True)
+        info.addWidget(self.thumb_selected)
+        self.thumb_pause = QPushButton('Pause thumbnails')
+        self.thumb_pause.clicked.connect(self.toggle_thumbnails)
+        info.addWidget(self.thumb_pause)
+        row.addLayout(info,1)
+        layout.addLayout(row)
+        self.thumb_timer = QTimer(self)
+        self.thumb_timer.setInterval(2000)
+        self.thumb_timer.timeout.connect(self.update_thumbnail_status)
+        self.thumb_timer.start()
+
+    def start_thumbnail_worker(self):
+        if self.thumb_closing or self.thumb_process.state() != QProcess.ProcessState.NotRunning:
+            return
+        self.thumb_error = ''
+        self.thumb_paused = False
+        self.thumb_pause.setText('Pause thumbnails')
+        args = ['--thumbnail-worker',str(DB)]
+        if not getattr(sys,'frozen',False):
+            args.insert(0,str(Path(__file__).resolve()))
+        self.thumb_process.start(sys.executable,args)
+
+    def thumbnail_worker_finished(self, code, status):
+        if not self.thumb_paused and not self.thumb_closing:
+            self.thumb_error = f'Worker stopped (exit {code}); see thumbnail-worker.log if present.'
+            self.thumb_pause.setText('Restart thumbnails')
+        self.update_thumbnail_status()
+
+    def thumbnail_worker_error(self, error):
+        if not self.thumb_paused and not self.thumb_closing:
+            self.thumb_error = self.thumb_process.errorString()
+            self.thumb_pause.setText('Restart thumbnails')
+
+    def stop_thumbnail_worker(self):
+        if self.thumb_process.state() != QProcess.ProcessState.NotRunning:
+            # A killed job is not committed; the worker resumes it next time.
+            self.thumb_process.kill()
+            self.thumb_process.waitForFinished(1000)
+
+    def toggle_thumbnails(self):
+        if self.thumb_process.state() == QProcess.ProcessState.NotRunning:
+            self.start_thumbnail_worker()
+        else:
+            self.thumb_paused = True
+            self.thumb_pause.setText('Resume thumbnails')
+            self.stop_thumbnail_worker()
+        self.update_thumbnail_status()
+
+    def prioritize_thumbnail(self,path):
+        # Best-effort priority update, never wait on a scanner's write lock.
+        try:
+            self.db.execute('PRAGMA busy_timeout=50')
+            thumbs.request(self.db,path)
+        except sqlite3.OperationalError:
+            self.db.rollback()
+        finally:
+            self.db.execute('PRAGMA busy_timeout=15000')
+
+    def update_thumbnail_status(self):
+        if self.thumb_closing:
+            return
+        try:
+            total,ready,failed,retry,pending = thumbs.counts(self.db)
+            state = ('Paused' if self.thumb_paused else
+                     ('Stopped' if self.thumb_error else 'Background'))
+            self.thumb_status.setText(
+                f'{state} · {ready:,}/{total:,} cached · {pending:,} queued · '
+                f'{failed:,} rejected · {retry:,} retrying')
+            if self.thumb_error:
+                self.thumb_status.setToolTip(self.thumb_error)
+            else:
+                self.thumb_status.setToolTip('')
+            self.update_thumbnail_preview()
+        except sqlite3.OperationalError:
+            self.thumb_status.setText('Thumbnail cache busy; retrying…')
+
+    def update_thumbnail_preview(self):
+        if not self.path:
+            return
+        row = thumbs.cached(self.db,self.path)
+        key = (self.path, row[0],row[3],row[4],row[5],row[2]) if row else (self.path,None)
+        if key == self.thumb_key:
+            return
+        self.thumb_key = key
+        self.thumb_image.clear()
+        if not row:
+            self.thumb_image.setText('Queued')
+            self.thumb_selected.setText('Waiting for background generation.')
+            return
+        status, image, error = row[:3]
+        if status == 'ready' and image:
+            pix = QPixmap()
+            if pix.loadFromData(image):
+                self.thumb_image.setPixmap(pix.scaled(92,92,Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation))
+                self.thumb_selected.setText('Cached · 256 × 256 WebP')
+            else:
+                self.thumb_image.setText('Cached')
+                self.thumb_selected.setText('Thumbnail saved; Qt could not decode the preview.')
+        else:
+            self.thumb_image.setText('Retry' if status == 'retry' else 'Unavailable')
+            self.thumb_selected.setText(error or 'No thumbnail available.')
+
     def load_locations(self):
         self.locations.clear(); self.locations.addItems([p for (p,) in self.db.execute('SELECT path FROM locations ORDER BY path')])
     def add_location(self):
@@ -157,11 +291,13 @@ class Window(QMainWindow):
                 item=QTableWidgetItem(value); item.setToolTip(path); item.setData(Qt.ItemDataRole.UserRole,path); self.table.setItem(i,j,item)
         self.table.clearSelection(); self.table.blockSignals(False); self.clear_model(); self.status.setText(f'{len(rows):,} models shown')
     def clear_model(self):
+        self.thumb_key=None; self.thumb_image.clear(); self.thumb_image.setText('No preview'); self.thumb_selected.setText('Select a model to inspect its cached thumbnail.')
         self.path=None; self.actor=None; self.renderer.RemoveAllViewProps(); self.vtk.GetRenderWindow().Render(); self.model.setText('Select a model'); self.details.clear(); self.open.setEnabled(False); self.reveal.setEnabled(False)
     def select_model(self):
         items=self.table.selectedItems()
         if not items: return
         path=items[0].data(Qt.ItemDataRole.UserRole); self.clear_model(); self.path=path; self.model.setText(os.path.basename(path)); self.reveal.setEnabled(os.path.isfile(path)); self.open.setEnabled(os.path.isfile(path))
+        self.prioritize_thumbnail(path); self.update_thumbnail_preview()
         if not os.path.isfile(path): self.details.setText('File unavailable. Reconnect its drive or rescan.'); return
         try:
             validate_stl(path)
@@ -214,6 +350,7 @@ class Window(QMainWindow):
     def closeEvent(self,event):
         if self.worker and self.worker.isRunning():
             self.worker.stop.set(); event.ignore(); self.status.setText('Canceling scan; close again when it finishes.'); return
+        self.thumb_closing=True; self.thumb_timer.stop(); self.stop_thumbnail_worker()
         self.vtk.Finalize(); self.db.close(); event.accept()
 
 

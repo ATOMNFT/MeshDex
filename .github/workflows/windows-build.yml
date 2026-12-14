@@ -19,7 +19,9 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -r requirements.txt pyinstaller
       - name: Validate syntax
-        run: python -m py_compile app.py
+        run: python -m py_compile app.py thumbnail_engine.py
+      - name: Thumbnail regression tests
+        run: python -m unittest discover -s tests -v
       - name: Build executable
         run: python -m PyInstaller --noconfirm --clean --onedir --windowed --name MeshDex --icon assets/meshdex.ico --collect-all vtkmodules app.py
       - name: Package Windows build
