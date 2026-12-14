@@ -236,3 +236,19 @@ def worker_loop(database):
         with open(Path(database).parent/'thumbnail-worker.log','a',encoding='utf-8') as log:
             traceback.print_exc(file=log)
         raise
+
+
+def cache_bytes(db):
+    return db.execute('SELECT COALESCE(SUM(length(image)),0) FROM thumbnails').fetchone()[0]
+
+
+def manage_cache(db,action):
+    """Caller stops local renderer before changing cache entries."""
+    with db:
+        if action=='clear':
+            n=db.execute('DELETE FROM thumbnails').rowcount
+            db.execute('DELETE FROM thumbnail_requests')
+            return n
+        if action=='retry':
+            return db.execute("DELETE FROM thumbnails WHERE status IN ('error','retry')").rowcount
+        raise ValueError('Unknown cache action.')

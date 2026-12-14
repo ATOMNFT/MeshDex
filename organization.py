@@ -80,23 +80,55 @@ def clear_history(db):
     with db:
         db.execute('DELETE FROM recent_models')
 
-def query_models(db,search='',scope='all',value=None,root=None):
-    sql='SELECT m.path,m.size FROM models m'
-    clauses=['instr(lower(m.path),?)>0']
-    params=[search.strip().lower()]
-    order='m.path'
+SIZE_RANGES={'any':(None,None),'small':(None,1048576),
+             'medium':(1048576,10485760),'large':(10485760,None)}
+
+def query_models(db,search='',scope='all',value=None,root=None,
+                 sort=None,descending=False,size_range='any',search_tags=False):
+    import os
+    db.create_function('mesh_name',1,lambda p: os.path.basename(p.replace('\\','/')).casefold(),deterministic=True)
+    db.create_function('mesh_fold',1,lambda s: unicodedata.normalize('NFKC',s or '').casefold(),deterministic=True)
+    q=unicodedata.normalize('NFKC',search.strip()).casefold()
+    sql='SELECT m.path,m.size FROM models m LEFT JOIN recent_models r ON r.path=m.path'
+    if search_tags:
+        clauses=['(instr(mesh_fold(m.path),?)>0 OR EXISTS (SELECT 1 FROM model_tags mt JOIN tags t ON t.id=mt.tag_id WHERE mt.path=m.path AND instr(t.name_key,?)>0))']
+        params=[q,q]
+    else:
+        clauses=['instr(mesh_fold(m.path),?)>0']
+        params=[q]
     if scope=='favorites':
         clauses.append('EXISTS (SELECT 1 FROM favorites f WHERE f.path=m.path)')
     elif scope=='recent':
-        sql+=' JOIN recent_models r ON r.path=m.path'
-        order='r.viewed_at DESC,m.path'
+        clauses.append('r.path IS NOT NULL')
     elif scope=='tag':
         clauses.append('EXISTS (SELECT 1 FROM model_tags t WHERE t.path=m.path AND t.tag_id=?)')
         params.append(value)
     if root is not None:
         clauses.append('m.root=?')
         params.append(root)
+    low,high=SIZE_RANGES.get(size_range,SIZE_RANGES['any'])
+    if low is not None:
+        clauses.append('m.size>=?')
+        params.append(low)
+    if high is not None:
+        clauses.append('m.size<?')
+        params.append(high)
+    direction=' DESC' if descending else ' ASC'
+    if sort=='recent':
+        order='r.viewed_at IS NULL ASC,r.viewed_at'+direction+',m.path ASC'
+    elif sort in ('name','size','modified'):
+        column={'name':'mesh_name(m.path)','size':'m.size','modified':'m.mtime'}[sort]
+        order=column+direction+',m.path ASC'
+    else:
+        order='r.viewed_at DESC,m.path' if scope=='recent' else 'm.path'
     return db.execute(sql+' WHERE '+' AND '.join(clauses)+' ORDER BY '+order,params).fetchall()
+
+def library_statistics(db):
+    total,size=db.execute('SELECT COUNT(*),COALESCE(SUM(size),0) FROM models').fetchone()
+    _,favorites,recent=counts(db)
+    return dict(total=total,size=size,favorites=favorites,recent=recent,
+                tags=db.execute('SELECT COUNT(*) FROM tags').fetchone()[0],
+                locations=db.execute('SELECT COUNT(*) FROM locations').fetchone()[0])
 
 def counts(db):
     return db.execute("""SELECT COUNT(*),

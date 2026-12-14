@@ -8,6 +8,7 @@ import struct
 from pathlib import Path
 import thumbnail_engine as thumbs
 import organization as org
+import diagnostics
 
 # Worker dispatch precedes Qt/VTK imports, including in frozen builds.
 if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--thumbnail-worker":
@@ -18,7 +19,7 @@ from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
     QHBoxLayout, QLabel, QPushButton, QFileDialog, QListWidget, QLineEdit,
     QTableWidget, QTableWidgetItem, QHeaderView, QSplitter, QMessageBox,
-    QAbstractItemView, QProgressBar, QListView, QStackedWidget, QSlider, QButtonGroup, QComboBox, QInputDialog, QMenu, QDialog, QDialogButtonBox, QListWidgetItem)
+    QAbstractItemView, QProgressBar, QListView, QStackedWidget, QSlider, QButtonGroup, QComboBox, QInputDialog, QMenu, QDialog, QDialogButtonBox, QListWidgetItem, QCheckBox, QFormLayout, QPlainTextEdit)
 from gallery import (GalleryModel, PreviewCache, CardDelegate, configure_view,
                      PATH_ROLE, thumbnail_size, view_mode, MIN_SIZE, MAX_SIZE)
 from vtkmodules.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor
@@ -40,6 +41,7 @@ def connect():
     db.execute('CREATE TABLE IF NOT EXISTS models(path TEXT PRIMARY KEY, root TEXT NOT NULL, size INTEGER, mtime REAL)')
     thumbs.migrate(db)
     org.migrate(db)
+    diagnostics.migrate(db)
     db.commit()
     return db
 
@@ -83,6 +85,7 @@ class Scanner(QThread):
                 for root in self.roots:
                     if self.stop.is_set(): break
                     if not os.path.isdir(root):
+                        diagnostics.replace_scan_issues(db,root,[(root,'Location unavailable or not a directory')]); db.commit()
                         errors += 1; continue
                     seen = set(); failed = []
                     for folder, dirs, files in os.walk(root, followlinks=False, onerror=failed.append):
@@ -99,11 +102,14 @@ class Scanner(QThread):
                                 count += 1
                                 if count % 100 == 0:
                                     db.commit(); self.progress.emit(folder,count)
-                            except OSError as e: failed.append(e)
+                            except OSError as e:
+                                if not e.filename: e.filename=path
+                                failed.append(e)
                     # Never remove entries after an incomplete or inaccessible scan.
                     if not failed and not self.stop.is_set():
                         old = db.execute('SELECT path FROM models WHERE root=?',(root,)).fetchall()
                         db.executemany('DELETE FROM models WHERE path=?', ((p,) for (p,) in old if p not in seen))
+                    diagnostics.replace_scan_issues(db,root,[(getattr(e,'filename',None) or root,str(e)) for e in failed],complete=not self.stop.is_set())
                     errors += len(failed); db.commit()
             self.completed.emit(f"{'Canceled' if self.stop.is_set() else 'Scan complete'} · {count:,} STL files found · {errors} access issues")
         except Exception as e: self.completed.emit(f'Scan failed: {e}')
@@ -135,7 +141,7 @@ class Window(QMainWindow):
         self.reveal = QPushButton('Show in Explorer'); self.reveal.setEnabled(False); self.reveal.clicked.connect(self.show_file); r.addWidget(self.reveal); split.addWidget(right); split.setSizes([230,540,570])
         self.status = QLabel('Ready'); layout.addWidget(self.status); self.busy = QProgressBar(); self.busy.setRange(0,0); self.busy.hide(); layout.addWidget(self.busy)
         self.setup_thumbnail_engine(m)
-        self.load_locations(); self.refresh()
+        self.load_locations(); self.restore_library_filters(); self.refresh()
         QTimer.singleShot(0,self.start_thumbnail_worker)
     def setup_organization(self, layout):
         self.scope = 'all'
@@ -166,7 +172,7 @@ class Window(QMainWindow):
         layout.addWidget(QLabel('FILTER LOCATION'))
         self.root_filter=QComboBox()
         self.root_filter.addItem('All locations',None)
-        self.root_filter.currentIndexChanged.connect(lambda _: self.refresh())
+        self.root_filter.currentIndexChanged.connect(self.filters_changed)
         layout.addWidget(self.root_filter)
 
     def navigate_library(self,item,previous):
@@ -389,6 +395,36 @@ class Window(QMainWindow):
         self.size_slider.setAccessibleName('Thumbnail size')
         toolbar.addWidget(self.size_slider)
         layout.addLayout(toolbar)
+        filters=QHBoxLayout()
+        self.sort_box=QComboBox()
+        for label,key in [('Default','default'),('Name','name'),('File size','size'),('Modified','modified'),('Last viewed','recent')]:
+            self.sort_box.addItem(label,key)
+        self.sort_box.setToolTip('Sort models')
+        filters.addWidget(self.sort_box,1)
+        self.sort_direction=QPushButton('Ascending')
+        self.sort_direction.setCheckable(True)
+        filters.addWidget(self.sort_direction)
+        self.size_filter=QComboBox()
+        for label,key in [('Any size','any'),('Under 1 MiB','small'),('1–<10 MiB','medium'),('10 MiB and up','large')]:
+            self.size_filter.addItem(label,key)
+        filters.addWidget(self.size_filter,1)
+        layout.addLayout(filters)
+        extra=QHBoxLayout()
+        self.search_tags=QCheckBox('Search tags too')
+        self.search_tags.setChecked(True)
+        extra.addWidget(self.search_tags)
+        extra.addStretch()
+        reset=QPushButton('Reset filters')
+        reset.clicked.connect(self.reset_filters)
+        extra.addWidget(reset)
+        stats=QPushButton('Statistics')
+        stats.clicked.connect(self.show_statistics)
+        extra.addWidget(stats)
+        layout.addLayout(extra)
+        for widget in (self.sort_box,self.size_filter):
+            widget.currentIndexChanged.connect(self.filters_changed)
+        self.sort_direction.toggled.connect(self.filters_changed)
+        self.search_tags.toggled.connect(self.filters_changed)
         self.library_stack = QStackedWidget()
         self.gallery = QListView()
         self.gallery.setObjectName('gallery')
@@ -409,6 +445,208 @@ class Window(QMainWindow):
         layout.addWidget(self.library_stack,1)
         self.size_slider.valueChanged.connect(self.change_thumbnail_size)
         self.set_library_view(self.gallery_mode)
+
+    def restore_library_filters(self):
+        controls=(self.sort_box,self.size_filter,self.sort_direction,self.search_tags,self.root_filter)
+        for widget in controls: widget.blockSignals(True)
+        try:
+            self.sort_box.setCurrentIndex(max(0,self.sort_box.findData(self.settings.value('library/sort','default'))))
+            self.size_filter.setCurrentIndex(max(0,self.size_filter.findData(self.settings.value('library/size_filter','any'))))
+            self.sort_direction.setChecked(self.settings.value('library/descending',False,type=bool))
+            self.search_tags.setChecked(self.settings.value('library/search_tags',True,type=bool))
+            self.root_filter.setCurrentIndex(max(0,self.root_filter.findData(self.settings.value('library/root',''))))
+        finally:
+            for widget in controls: widget.blockSignals(False)
+        self.update_filter_controls()
+
+    def update_filter_controls(self):
+        self.sort_direction.setText('Descending' if self.sort_direction.isChecked() else 'Ascending')
+        self.sort_direction.setEnabled(self.sort_box.currentData()!='default')
+
+    def filters_changed(self,*_):
+        self.update_filter_controls()
+        self.settings.setValue('library/sort',self.sort_box.currentData())
+        self.settings.setValue('library/size_filter',self.size_filter.currentData())
+        self.settings.setValue('library/descending',self.sort_direction.isChecked())
+        self.settings.setValue('library/search_tags',self.search_tags.isChecked())
+        self.settings.setValue('library/root',self.root_filter.currentData() or '')
+        self.refresh(reload_selection=False)
+
+    def reset_filters(self):
+        controls=(self.sort_box,self.size_filter,self.sort_direction,self.search_tags,self.root_filter,self.nav,self.search)
+        for widget in controls: widget.blockSignals(True)
+        try:
+            self.timer.stop()
+            self.search.clear()
+            self.scope='all'
+            self.scope_value=None
+            self.nav.setCurrentRow(0)
+            self.tag_list.clearSelection()
+            self.root_filter.setCurrentIndex(0)
+            self.sort_box.setCurrentIndex(0)
+            self.size_filter.setCurrentIndex(0)
+            self.sort_direction.setChecked(False)
+            self.search_tags.setChecked(True)
+        finally:
+            for widget in controls: widget.blockSignals(False)
+        self.filters_changed()
+
+    @staticmethod
+    def format_bytes(value):
+        for unit in ('B','KiB','MiB','GiB','TiB'):
+            if value<1024 or unit=='TiB':
+                return f'{value:,.0f} {unit}' if unit=='B' else f'{value:,.2f} {unit}'
+            value/=1024
+
+    def show_statistics(self):
+        dialog=QDialog(self)
+        dialog.setWindowTitle('MeshDex · Library statistics')
+        layout=QVBoxLayout(dialog)
+        form=QFormLayout()
+        labels={}
+        for key,label in [('total','Total indexed models'),('size','Indexed model size'),('favorites','Favorites'),('tags','Custom tags'),('recent','Recently viewed'),('locations','Scan locations'),('ready','Cached thumbnails'),('pending','Queued thumbnails'),('failed','Rejected thumbnails'),('retry','Retrying thumbnails'),('bytes','Encoded thumbnail data'),('scan','Scan access issues')]:
+            labels[key]=QLabel('…')
+            form.addRow(label,labels[key])
+        layout.addLayout(form)
+        note=QLabel('Cache size measures encoded images, not the allocated SQLite database file.')
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        def update():
+            try:
+                stats=org.library_statistics(self.db)
+                _,ready,failed,retry,pending=thumbs.counts(self.db)
+                stats.update(ready=ready,failed=failed,retry=retry,pending=pending,bytes=thumbs.cache_bytes(self.db),
+                             scan=self.db.execute('SELECT COUNT(*) FROM scan_issues').fetchone()[0])
+                for key,label in labels.items():
+                    label.setText(self.format_bytes(stats[key]) if key in ('size','bytes') else f'{stats[key]:,}')
+            except sqlite3.OperationalError:
+                pass
+        for title,action,restart in [('Clear cache (pause generation)','clear',False),('Rebuild cache','clear',True),('Retry failed thumbnails','retry',True)]:
+            button=QPushButton(title)
+            def invoke(checked=False,a=action,r=restart):
+                self.cache_action(a,r)
+                update()
+            button.clicked.connect(invoke)
+            layout.addWidget(button)
+        issues=QPushButton('View scan and rejection details')
+        issues.clicked.connect(self.show_issues)
+        layout.addWidget(issues)
+        close=QPushButton('Close')
+        close.clicked.connect(dialog.accept)
+        layout.addWidget(close)
+        timer=QTimer(dialog)
+        timer.setInterval(2000)
+        timer.timeout.connect(update)
+        update()
+        timer.start()
+        dialog.resize(440,540)
+        dialog.exec()
+        timer.stop()
+
+    def cache_action(self,action,restart):
+        if action=='clear':
+            title='Rebuild cache' if restart else 'Clear cache'
+            message='Delete generated thumbnails only? Indexed models, tags, favorites and original files remain unchanged.'
+            if QMessageBox.question(self,title,message)!=QMessageBox.StandardButton.Yes:
+                return
+        was_running=self.thumb_process.state()!=QProcess.ProcessState.NotRunning
+        self.thumb_paused=True
+        self.stop_thumbnail_worker()
+        if self.thumb_process.state()!=QProcess.ProcessState.NotRunning:
+            QMessageBox.warning(self,'Cache management','Worker has not stopped. Try again.')
+            return
+        self.thumb_pause.setText('Resume thumbnails')
+        ok=self.organization_write(lambda: thumbs.manage_cache(self.db,action))
+        if ok:
+            self.gallery_cache.clear()
+            self.thumb_key=None
+        if (ok and restart) or (not ok and was_running):
+            self.start_thumbnail_worker()
+        self.update_thumbnail_status()
+
+    def show_issues(self):
+        dialog=QDialog(self)
+        dialog.setWindowTitle('MeshDex · Scan and rejection details')
+        layout=QVBoxLayout(dialog)
+        intro=QLabel('Scan access issues prevent indexing. Thumbnail rejection does not remove a model from the library. Some valid models exceed the thumbnail renderer limits.')
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+        search=QLineEdit()
+        search.setPlaceholderText('Filter by file, path, reason or issue type…')
+        layout.addWidget(search)
+        table=QTableWidget(0,4)
+        table.setHorizontalHeaderLabels(['Issue','Path','Reason','Next action'])
+        table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        table.horizontalHeader().setSectionResizeMode(1,QHeaderView.ResizeMode.Stretch)
+        table.horizontalHeader().setSectionResizeMode(2,QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(table,1)
+        details=QPlainTextEdit()
+        details.setReadOnly(True)
+        details.setMaximumHeight(130)
+        layout.addWidget(details)
+        count=QLabel()
+        layout.addWidget(count)
+        displayed=[]
+        def refresh_issues(*_):
+            q=search.text().strip().casefold()
+            displayed[:]=[row for row in diagnostics.list_issues(self.db,thumbs.RENDER_VERSION)
+                          if q in ' '.join(row).casefold()]
+            table.setRowCount(len(displayed))
+            for i,(kind,path,root,reason,action) in enumerate(displayed):
+                for j,value in enumerate((kind,path,reason,action)):
+                    item=QTableWidgetItem(value)
+                    item.setToolTip(value)
+                    table.setItem(i,j,item)
+            table.clearSelection()
+            details.clear()
+            count.setText(f'{len(displayed):,} issues shown · refresh to update')
+        def selected():
+            i=table.currentRow()
+            if 0<=i<len(displayed) and table.selectedItems():
+                return displayed[i]
+            return None
+        def show_detail():
+            row=selected()
+            if row:
+                kind,path,root,reason,action=row
+                details.setPlainText(f'{kind}\nPath: {path}\nLocation: {root}\nReason: {reason}\nNext action: {action}')
+            else:
+                details.clear()
+        def reveal():
+            row=selected()
+            if not row: return
+            path=row[1]
+            try:
+                if os.path.isfile(path):
+                    subprocess.Popen(['explorer.exe','/select,',path])
+                elif os.path.isdir(path):
+                    subprocess.Popen(['explorer.exe',path])
+                else:
+                    QMessageBox.information(dialog,'Unavailable','This path is currently unavailable.')
+            except OSError as exc:
+                QMessageBox.warning(dialog,'Explorer',str(exc))
+        def copy_details():
+            row=selected()
+            if row: QApplication.clipboard().setText(details.toPlainText())
+        row=QHBoxLayout()
+        for label,callback in [('Refresh',refresh_issues),('Copy details',copy_details),('Show in Explorer',reveal)]:
+            button=QPushButton(label)
+            button.clicked.connect(callback)
+            row.addWidget(button)
+        retry=QPushButton('Retry failed thumbnails')
+        retry.clicked.connect(lambda: (self.cache_action('retry',True),refresh_issues()))
+        row.addWidget(retry)
+        close=QPushButton('Close')
+        close.clicked.connect(dialog.accept)
+        row.addWidget(close)
+        layout.addLayout(row)
+        table.itemSelectionChanged.connect(show_detail)
+        search.textChanged.connect(refresh_issues)
+        refresh_issues()
+        dialog.resize(960,560)
+        dialog.exec()
 
     def set_library_view(self, mode):
         self.gallery_mode = view_mode(mode)
@@ -497,6 +735,7 @@ class Window(QMainWindow):
         self.thumb_pause = QPushButton('Pause thumbnails')
         self.thumb_pause.clicked.connect(self.toggle_thumbnails)
         info.addWidget(self.thumb_pause)
+        issues=QPushButton('View scan / rejection details'); issues.clicked.connect(self.show_issues); info.addWidget(issues)
         row.addLayout(info,1)
         layout.addLayout(row)
         self.thumb_timer = QTimer(self)
@@ -636,7 +875,9 @@ class Window(QMainWindow):
         self.cancel.setEnabled(False); self.busy.hide(); self.worker.deleteLater(); self.worker = None
     def refresh(self, reload_selection=True):
         self.update_organization()
-        rows = org.query_models(self.db,self.search.text(),self.scope,self.scope_value,self.root_filter.currentData())
+        rows = org.query_models(self.db,self.search.text(),self.scope,self.scope_value,self.root_filter.currentData(),
+                                sort=self.sort_box.currentData(),descending=self.sort_direction.isChecked(),
+                                size_range=self.size_filter.currentData(),search_tags=self.search_tags.isChecked())
         # Preserve an existing selection when switching filters or rescanning.
         previous = self.path
         self.syncing_selection = True
