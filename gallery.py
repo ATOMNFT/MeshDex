@@ -5,7 +5,7 @@ import time
 from collections import OrderedDict
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QAbstractListModel, QModelIndex, QSize, QRect
+from PySide6.QtCore import Qt, QAbstractListModel, QModelIndex, QSize, QRect, Signal, QEvent
 from PySide6.QtGui import QColor, QFont, QIcon, QPixmap, QPen, QPainter
 from PySide6.QtWidgets import QStyledItemDelegate, QStyle, QListView
 
@@ -18,6 +18,7 @@ CACHE_LIMIT = 128
 NEGATIVE_TTL = 2.0
 PATH_ROLE = int(Qt.ItemDataRole.UserRole) + 1
 SIZE_ROLE = PATH_ROLE + 1
+FAVORITE_ROLE = SIZE_ROLE + 1
 
 
 def thumbnail_size(value):
@@ -36,6 +37,12 @@ class GalleryModel(QAbstractListModel):
         super().__init__(parent)
         self.rows = []
         self.positions = {}
+        self.favorites = set()
+
+    def set_favorites(self, paths):
+        self.favorites = set(paths)
+        if self.rows:
+            self.dataChanged.emit(self.index(0,0),self.index(len(self.rows)-1,0),[FAVORITE_ROLE])
 
     def replace(self, rows):
         self.beginResetModel()
@@ -56,6 +63,8 @@ class GalleryModel(QAbstractListModel):
             return path
         if role == PATH_ROLE:
             return path
+        if role == FAVORITE_ROLE:
+            return path in self.favorites
         if role == SIZE_ROLE:
             return size
         if role == Qt.ItemDataRole.AccessibleTextRole:
@@ -112,6 +121,16 @@ class PreviewCache:
 
 
 class CardDelegate(QStyledItemDelegate):
+    favoriteRequested = Signal(str)
+
+    def star_rect(self,rect):
+        return QRect(rect.right()-34,rect.top()+10,26,26)
+
+    def editorEvent(self,event,model,option,index):
+        if event.type()==QEvent.Type.MouseButtonRelease and event.button()==Qt.MouseButton.LeftButton and self.star_rect(option.rect).contains(event.position().toPoint()):
+            self.favoriteRequested.emit(index.data(PATH_ROLE))
+            return True
+        return super().editorEvent(event,model,option,index)
     def __init__(self, cache, size=DEFAULT_SIZE, parent=None):
         super().__init__(parent)
         self.cache = cache
@@ -156,6 +175,12 @@ class CardDelegate(QStyledItemDelegate):
                 painter.setFont(option.font)
                 painter.drawText(image_rect.adjusted(4,4,-4,-4),
                                  Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,text)
+            star=self.star_rect(option.rect)
+            painter.setPen(QColor('#efc75e' if index.data(FAVORITE_ROLE) else '#c1ccda'))
+            painter.setBrush(QColor('#202b39'))
+            painter.drawRoundedRect(star,5,5)
+            star_font=QFont(option.font); star_font.setPointSize(14); painter.setFont(star_font)
+            painter.drawText(star,Qt.AlignmentFlag.AlignCenter,'★' if index.data(FAVORITE_ROLE) else '☆')
             x = rect.x()+8
             width = rect.width()-16
             name_rect = QRect(x,image_rect.bottom()+5,width,20)

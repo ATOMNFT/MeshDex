@@ -7,6 +7,7 @@ import threading
 import struct
 from pathlib import Path
 import thumbnail_engine as thumbs
+import organization as org
 
 # Worker dispatch precedes Qt/VTK imports, including in frozen builds.
 if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--thumbnail-worker":
@@ -17,7 +18,7 @@ from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
     QHBoxLayout, QLabel, QPushButton, QFileDialog, QListWidget, QLineEdit,
     QTableWidget, QTableWidgetItem, QHeaderView, QSplitter, QMessageBox,
-    QAbstractItemView, QProgressBar, QListView, QStackedWidget, QSlider, QButtonGroup)
+    QAbstractItemView, QProgressBar, QListView, QStackedWidget, QSlider, QButtonGroup, QComboBox, QInputDialog, QMenu, QDialog, QDialogButtonBox, QListWidgetItem)
 from gallery import (GalleryModel, PreviewCache, CardDelegate, configure_view,
                      PATH_ROLE, thumbnail_size, view_mode, MIN_SIZE, MAX_SIZE)
 from vtkmodules.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor
@@ -38,6 +39,7 @@ def connect():
     db.execute('CREATE TABLE IF NOT EXISTS locations(path TEXT PRIMARY KEY)')
     db.execute('CREATE TABLE IF NOT EXISTS models(path TEXT PRIMARY KEY, root TEXT NOT NULL, size INTEGER, mtime REAL)')
     thumbs.migrate(db)
+    org.migrate(db)
     db.commit()
     return db
 
@@ -115,17 +117,19 @@ class Window(QMainWindow):
         top = QHBoxLayout(); brand = QLabel('Mesh<span style="color:#70b5ff">Dex</span>'); brand.setStyleSheet('font-size:25px;font-weight:700'); top.addWidget(brand); top.addStretch()
         self.configure = QPushButton('Slicer settings'); self.configure.clicked.connect(self.choose_slicer); top.addWidget(self.configure); layout.addLayout(top)
         split = QSplitter(Qt.Orientation.Horizontal); layout.addWidget(split,1)
-        left = QWidget(); l = QVBoxLayout(left); l.addWidget(QLabel('SCAN LOCATIONS')); self.locations = QListWidget(); l.addWidget(self.locations)
+        left = QWidget(); l = QVBoxLayout(left); self.setup_organization(l); l.addWidget(QLabel('SCAN LOCATIONS')); self.locations = QListWidget(); l.addWidget(self.locations)
         self.add = QPushButton('+ Add folder'); self.add.clicked.connect(self.add_location); l.addWidget(self.add)
         self.remove = QPushButton('Remove selected'); self.remove.clicked.connect(self.remove_location); l.addWidget(self.remove)
         self.scan = QPushButton('Scan all locations'); self.scan.clicked.connect(self.start_scan); l.addWidget(self.scan)
         self.cancel = QPushButton('Cancel scan'); self.cancel.setEnabled(False); self.cancel.clicked.connect(self.cancel_scan); l.addWidget(self.cancel); split.addWidget(left)
         middle = QWidget(); m = QVBoxLayout(middle); self.search = QLineEdit(); self.search.setPlaceholderText('Search file names or paths…'); m.addWidget(self.search)
         self.timer = QTimer(self); self.timer.setSingleShot(True); self.timer.setInterval(180); self.timer.timeout.connect(self.refresh); self.search.textChanged.connect(lambda _: self.timer.start())
-        self.table = QTableWidget(0,3); self.table.setHorizontalHeaderLabels(['Model','Size','Location']); self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows); self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection); self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers); self.table.verticalHeader().hide(); self.table.horizontalHeader().setSectionResizeMode(0,QHeaderView.ResizeMode.Stretch); self.table.horizontalHeader().setSectionResizeMode(2,QHeaderView.ResizeMode.Stretch); self.table.itemSelectionChanged.connect(self.select_model); self.setup_gallery(m); split.addWidget(middle)
+        self.table = QTableWidget(0,3); self.table.setHorizontalHeaderLabels(['Model','Size','Location']); self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows); self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection); self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers); self.table.verticalHeader().hide(); self.table.horizontalHeader().setSectionResizeMode(0,QHeaderView.ResizeMode.Stretch); self.table.horizontalHeader().setSectionResizeMode(2,QHeaderView.ResizeMode.Stretch); self.table.itemSelectionChanged.connect(self.select_model); self.setup_gallery(m); self.setup_context_menus(); split.addWidget(middle)
         right = QWidget(); r = QVBoxLayout(right); self.model = QLabel('Select a model'); self.model.setWordWrap(True); r.addWidget(self.model)
         self.vtk = QVTKRenderWindowInteractor(right); r.addWidget(self.vtk,1); self.renderer = vtkRenderer(); self.renderer.SetBackground(0.075,0.095,0.13); self.vtk.GetRenderWindow().AddRenderer(self.renderer); self.vtk.SetInteractorStyle(vtkInteractorStyleTrackballCamera()); self.vtk.Initialize()
         controls = QHBoxLayout(); reset = QPushButton('Reset view'); reset.clicked.connect(self.reset_view); controls.addWidget(reset); self.wire = QPushButton('Wireframe'); self.wire.setCheckable(True); self.wire.toggled.connect(self.wireframe); controls.addWidget(self.wire); r.addLayout(controls)
+        self.favorite_button=QPushButton('☆ Favorite'); self.favorite_button.setEnabled(False); self.favorite_button.clicked.connect(lambda: self.toggle_favorite(self.path)); r.addWidget(self.favorite_button)
+        self.tags_button=QPushButton('Edit model tags'); self.tags_button.setEnabled(False); self.tags_button.clicked.connect(lambda: self.edit_model_tags(self.path)); r.addWidget(self.tags_button)
         self.details = QLabel(''); self.details.setWordWrap(True); r.addWidget(self.details)
         self.open = QPushButton('Open in Slicer'); self.open.setObjectName('primary'); self.open.setEnabled(False); self.open.clicked.connect(self.open_slicer); r.addWidget(self.open)
         self.reveal = QPushButton('Show in Explorer'); self.reveal.setEnabled(False); self.reveal.clicked.connect(self.show_file); r.addWidget(self.reveal); split.addWidget(right); split.setSizes([230,540,570])
@@ -133,6 +137,229 @@ class Window(QMainWindow):
         self.setup_thumbnail_engine(m)
         self.load_locations(); self.refresh()
         QTimer.singleShot(0,self.start_thumbnail_worker)
+    def setup_organization(self, layout):
+        self.scope = 'all'
+        self.scope_value = None
+        layout.addWidget(QLabel('LIBRARY'))
+        self.nav = QListWidget()
+        self.nav.setMaximumHeight(108)
+        for label,scope in [('All Models','all'),('Favorites','favorites'),('Recently Viewed','recent')]:
+            item=QListWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole,scope)
+            self.nav.addItem(item)
+        self.nav.setCurrentRow(0)
+        self.nav.currentItemChanged.connect(self.navigate_library)
+        layout.addWidget(self.nav)
+        clear=QPushButton('Clear recent history')
+        clear.clicked.connect(self.clear_recent)
+        layout.addWidget(clear)
+        layout.addWidget(QLabel('TAGS'))
+        self.tag_list=QListWidget()
+        self.tag_list.setMaximumHeight(150)
+        self.tag_list.itemClicked.connect(self.navigate_tag)
+        self.tag_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tag_list.customContextMenuRequested.connect(self.tag_menu)
+        layout.addWidget(self.tag_list)
+        new=QPushButton('+ New tag')
+        new.clicked.connect(self.new_tag)
+        layout.addWidget(new)
+        layout.addWidget(QLabel('FILTER LOCATION'))
+        self.root_filter=QComboBox()
+        self.root_filter.addItem('All locations',None)
+        self.root_filter.currentIndexChanged.connect(lambda _: self.refresh())
+        layout.addWidget(self.root_filter)
+
+    def navigate_library(self,item,previous):
+        if item is None:
+            return
+        self.scope=item.data(Qt.ItemDataRole.UserRole)
+        self.scope_value=None
+        self.tag_list.clearSelection()
+        self.refresh()
+
+    def navigate_tag(self,item):
+        self.scope='tag'
+        self.scope_value=item.data(Qt.ItemDataRole.UserRole)
+        self.nav.blockSignals(True)
+        self.nav.clearSelection()
+        self.nav.setCurrentRow(-1)
+        self.nav.blockSignals(False)
+        self.refresh()
+
+    def update_organization(self):
+        total,favorites,recent=org.counts(self.db)
+        for i,(label,n) in enumerate(zip(('All Models','Favorites','Recently Viewed'),(total,favorites,recent))):
+            self.nav.item(i).setText(f'{label} ({n:,})')
+        self.favorite_paths=org.favorite_paths(self.db)
+        self.gallery_model.set_favorites(self.favorite_paths)
+        self.tag_list.blockSignals(True)
+        self.tag_list.clear()
+        for tag_id,name,n in org.tags(self.db):
+            item=QListWidgetItem(f'{name} ({n:,})')
+            item.setData(Qt.ItemDataRole.UserRole,tag_id)
+            item.setToolTip(name)
+            self.tag_list.addItem(item)
+            if self.scope=='tag' and self.scope_value==tag_id:
+                self.tag_list.setCurrentItem(item)
+        self.tag_list.blockSignals(False)
+        if self.scope=='tag' and self.tag_list.currentItem() is None:
+            self.scope='all'
+            self.scope_value=None
+            self.nav.blockSignals(True)
+            self.nav.setCurrentRow(0)
+            self.nav.blockSignals(False)
+        self.update_model_actions()
+
+    def update_model_actions(self):
+        path=self.path
+        enabled=bool(path and self.db.execute('SELECT 1 FROM models WHERE path=?',(path,)).fetchone())
+        self.favorite_button.setEnabled(enabled)
+        self.tags_button.setEnabled(enabled)
+        self.favorite_button.setText('★ Remove favorite' if path in getattr(self,'favorite_paths',set()) else '☆ Add favorite')
+        if enabled:
+            names=[name for i,name,_ in org.tags(self.db) if i in org.assigned_tags(self.db,path)]
+            self.tags_button.setText('Tags: '+', '.join(names) if names else 'Edit model tags')
+            self.tags_button.setToolTip(', '.join(names) if names else 'Assign custom tags')
+        else:
+            self.tags_button.setText('Edit model tags')
+            self.tags_button.setToolTip('')
+
+    def organization_write(self, operation):
+        try:
+            self.db.execute('PRAGMA busy_timeout=150')
+            operation()
+            return True
+        except (sqlite3.Error,ValueError) as exc:
+            self.db.rollback()
+            QMessageBox.warning(self,'Library organization',str(exc))
+            return False
+        finally:
+            self.db.execute('PRAGMA busy_timeout=15000')
+
+    def new_tag(self):
+        name,ok=QInputDialog.getText(self,'New tag','Tag name:')
+        if ok and self.organization_write(lambda: org.create_tag(self.db,name)):
+            self.update_organization()
+
+    def tag_menu(self,pos):
+        item=self.tag_list.itemAt(pos)
+        if not item:
+            return
+        tag_id=item.data(Qt.ItemDataRole.UserRole)
+        name=item.toolTip()
+        menu=QMenu(self)
+        rename=menu.addAction('Rename tag')
+        remove=menu.addAction('Delete tag')
+        chosen=menu.exec(self.tag_list.viewport().mapToGlobal(pos))
+        if chosen==rename:
+            value,ok=QInputDialog.getText(self,'Rename tag','Tag name:',text=name)
+            if ok and self.organization_write(lambda: org.rename_tag(self.db,tag_id,value)):
+                self.update_organization()
+        elif chosen==remove:
+            if QMessageBox.question(self,'Delete tag',f'Delete "{name}" from all models? STL files are unchanged.')==QMessageBox.StandardButton.Yes:
+                if self.organization_write(lambda: org.delete_tag(self.db,tag_id)):
+                    self.refresh()
+
+    def edit_model_tags(self,path):
+        if not path:
+            return
+        dialog=QDialog(self)
+        dialog.setWindowTitle('Model tags')
+        layout=QVBoxLayout(dialog)
+        layout.addWidget(QLabel(os.path.basename(path)))
+        items=QListWidget()
+        layout.addWidget(items)
+        checked=org.assigned_tags(self.db,path)
+        def append_tags(selected):
+            items.clear()
+            for tag_id,name,_ in org.tags(self.db):
+                item=QListWidgetItem(name)
+                item.setData(Qt.ItemDataRole.UserRole,tag_id)
+                item.setFlags(item.flags()|Qt.ItemFlag.ItemIsUserCheckable)
+                item.setCheckState(Qt.CheckState.Checked if tag_id in selected else Qt.CheckState.Unchecked)
+                items.addItem(item)
+        def selected_ids():
+            return {items.item(i).data(Qt.ItemDataRole.UserRole) for i in range(items.count())
+                    if items.item(i).checkState()==Qt.CheckState.Checked}
+        def add_tag():
+            name,ok=QInputDialog.getText(dialog,'New tag','Tag name:')
+            if ok:
+                selected=selected_ids()
+                try:
+                    selected.add(org.create_tag(self.db,name))
+                    append_tags(selected)
+                except (ValueError,sqlite3.Error) as exc:
+                    QMessageBox.warning(dialog,'New tag',str(exc))
+        append_tags(checked)
+        new=QPushButton('+ New tag')
+        new.clicked.connect(add_tag)
+        layout.addWidget(new)
+        buttons=QDialogButtonBox(QDialogButtonBox.StandardButton.Ok|QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        dialog.resize(360,360)
+        if dialog.exec()==QDialog.DialogCode.Accepted:
+            if self.organization_write(lambda: org.set_tags(self.db,path,selected_ids())):
+                self.refresh(reload_selection=False)
+        else:
+            self.update_organization()
+
+    def toggle_favorite(self,path):
+        if path and self.organization_write(lambda: org.toggle_favorite(self.db,path)):
+            if self.scope=='favorites':
+                self.refresh(reload_selection=False)
+            else:
+                self.update_organization()
+                self.update_list_stars()
+                self.gallery.viewport().update()
+
+    def clear_recent(self):
+        if QMessageBox.question(self,'Clear history','Clear recently viewed models? Favorites and tags are unchanged.')==QMessageBox.StandardButton.Yes:
+            if self.organization_write(lambda: org.clear_history(self.db)):
+                self.refresh(reload_selection=False)
+
+    def update_list_stars(self):
+        for path,row in self.table_positions.items():
+            item=self.table.item(row,0)
+            if item:
+                item.setText(('★ ' if path in self.favorite_paths else '')+os.path.basename(path))
+
+    def setup_context_menus(self):
+        for view in (self.gallery,self.table):
+            view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            view.customContextMenuRequested.connect(lambda pos,v=view: self.model_menu(v,pos))
+        self.gallery_delegate.favoriteRequested.connect(self.toggle_favorite)
+
+    def model_menu(self,view,pos):
+        idx=view.indexAt(pos)
+        if not idx.isValid():
+            return
+        path=idx.data(PATH_ROLE if view is self.gallery else Qt.ItemDataRole.UserRole)
+        if not path:
+            return
+        menu=QMenu(self)
+        favorite=menu.addAction('Remove favorite' if path in self.favorite_paths else 'Add favorite')
+        tags=menu.addAction('Edit tags…')
+        preview=menu.addAction('Preview model')
+        explorer=menu.addAction('Show in Explorer')
+        slicer=menu.addAction('Open in Slicer')
+        explorer.setEnabled(os.path.isfile(path))
+        slicer.setEnabled(os.path.isfile(path))
+        chosen=menu.exec(view.viewport().mapToGlobal(pos))
+        if chosen==favorite:
+            self.toggle_favorite(path)
+        elif chosen==tags:
+            self.edit_model_tags(path)
+        elif chosen in (preview,explorer,slicer):
+            self.sync_library_selection(path)
+            if path!=self.path:
+                self.load_model(path)
+            if chosen==explorer and self.reveal.isEnabled():
+                self.show_file()
+            elif chosen==slicer and self.open.isEnabled():
+                self.open_slicer()
+
     def setup_gallery(self, layout):
         self.syncing_selection = False
         self.table_positions = {}
@@ -371,7 +598,16 @@ class Window(QMainWindow):
             self.thumb_selected.setText(error or 'No thumbnail available.')
 
     def load_locations(self):
-        self.locations.clear(); self.locations.addItems([p for (p,) in self.db.execute('SELECT path FROM locations ORDER BY path')])
+        paths=[p for (p,) in self.db.execute('SELECT path FROM locations ORDER BY path')]
+        self.locations.clear(); self.locations.addItems(paths)
+        previous=self.root_filter.currentData()
+        self.root_filter.blockSignals(True)
+        self.root_filter.clear()
+        self.root_filter.addItem('All locations',None)
+        for path in paths:
+            self.root_filter.addItem(path,path)
+        self.root_filter.setCurrentIndex(max(0,self.root_filter.findData(previous)))
+        self.root_filter.blockSignals(False)
     def add_location(self):
         p = QFileDialog.getExistingDirectory(self,'Choose a folder or drive');
         if not p: return
@@ -398,9 +634,9 @@ class Window(QMainWindow):
     def scan_finished(self):
         for b in (self.add,self.remove,self.scan): b.setEnabled(True)
         self.cancel.setEnabled(False); self.busy.hide(); self.worker.deleteLater(); self.worker = None
-    def refresh(self):
-        q = self.search.text().strip().lower()
-        rows = self.db.execute('SELECT path,size FROM models WHERE instr(lower(path),?)>0 ORDER BY path',(q,)).fetchall()
+    def refresh(self, reload_selection=True):
+        self.update_organization()
+        rows = org.query_models(self.db,self.search.text(),self.scope,self.scope_value,self.root_filter.currentData())
         # Preserve an existing selection when switching filters or rescanning.
         previous = self.path
         self.syncing_selection = True
@@ -422,14 +658,18 @@ class Window(QMainWindow):
             self.syncing_selection = False
         if previous in self.table_positions:
             self.sync_library_selection(previous)
-            self.load_model(previous)
+            if reload_selection:
+                self.load_model(previous,record_recent=False)
+            else:
+                self.update_model_actions()
         else:
             self.clear_model()
+        self.update_list_stars()
         self.status.setText(f'{len(rows):,} models shown')
         self.gallery.viewport().update()
     def clear_model(self):
         self.thumb_key=None; self.thumb_image.clear(); self.thumb_image.setText('No preview'); self.thumb_selected.setText('Select a model to inspect its cached thumbnail.')
-        self.path=None; self.actor=None; self.renderer.RemoveAllViewProps(); self.vtk.GetRenderWindow().Render(); self.model.setText('Select a model'); self.details.clear(); self.open.setEnabled(False); self.reveal.setEnabled(False)
+        self.path=None; self.update_model_actions(); self.actor=None; self.renderer.RemoveAllViewProps(); self.vtk.GetRenderWindow().Render(); self.model.setText('Select a model'); self.details.clear(); self.open.setEnabled(False); self.reveal.setEnabled(False)
     def select_model(self):
         if self.syncing_selection or self.gallery_mode != 'list':
             return
@@ -440,9 +680,9 @@ class Window(QMainWindow):
             self.sync_library_selection(path)
             self.load_model(path)
 
-    def load_model(self,path):
+    def load_model(self,path,record_recent=True):
         self.clear_model(); self.path=path; self.model.setText(os.path.basename(path)); self.reveal.setEnabled(os.path.isfile(path)); self.open.setEnabled(os.path.isfile(path))
-        self.prioritize_thumbnail(path); self.update_thumbnail_preview()
+        self.update_model_actions(); self.prioritize_thumbnail(path); self.update_thumbnail_preview()
         if not os.path.isfile(path): self.details.setText('File unavailable. Reconnect its drive or rescan.'); return
         try:
             validate_stl(path)
@@ -455,6 +695,15 @@ class Window(QMainWindow):
                 raise ValueError('STL reader rejected the model. It may be malformed or incomplete.')
             if not mesh.GetNumberOfCells(): raise ValueError('No triangles found')
             mapper=vtkPolyDataMapper(); mapper.SetInputData(mesh); self.actor=vtkActor(); self.actor.SetMapper(mapper); self.actor.GetProperty().SetColor(.50,.72,.92); self.renderer.AddActor(self.actor); self.wireframe(self.wire.isChecked()); self.reset_view()
+            if record_recent:
+                try:
+                    self.db.execute('PRAGMA busy_timeout=50')
+                    org.record_view(self.db,path)
+                except sqlite3.OperationalError:
+                    self.db.rollback()
+                finally:
+                    self.db.execute('PRAGMA busy_timeout=15000')
+                self.update_organization()
             b=mesh.GetBounds(); self.details.setText(f'Dimensions: {b[1]-b[0]:.2f} × {b[3]-b[2]:.2f} × {b[5]-b[4]:.2f} (file units)\nTriangles: {mesh.GetNumberOfCells():,}   ·   Vertices: {mesh.GetNumberOfPoints():,}\nSTL does not specify measurement units.')
         except Exception as e:
             self.actor=None; self.renderer.RemoveAllViewProps(); self.vtk.GetRenderWindow().Render()
