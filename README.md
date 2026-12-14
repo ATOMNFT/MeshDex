@@ -18,9 +18,17 @@ A local-first STL model library for Windows.
 
 ## Preview
 
-![MeshDex initial library and interactive viewer](assets/screenshot.webp)
+### Original Blue
 
-*Original v0.1.0 screenshot; updated gallery and theme screenshots pending.*
+[![MeshDex v0.2.0 Original Blue theme with visual STL gallery and interactive viewer](assets/screenshot-blue.webp)](assets/screenshot-blue.webp)
+
+### Additional themes
+
+| Dark | Light |
+| :---: | :---: |
+| [![MeshDex Dark theme](assets/screenshot-dark.webp)](assets/screenshot-dark.webp) | [![MeshDex Light theme](assets/screenshot-light.webp)](assets/screenshot-light.webp) |
+
+Switch between all three themes from the application toolbar. Click any screenshot to view it at full size.
 
 ## Features
 
