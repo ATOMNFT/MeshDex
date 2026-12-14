@@ -4,63 +4,76 @@
 
 **Discover. Preview. Print.**
 
-A local-first 3D model library for Windows.
+A local-first STL model library for Windows.
 
-![Version](https://img.shields.io/badge/version-0.1.0-168be8?style=flat-square)
+![Version](https://img.shields.io/badge/version-0.2.0-168be8?style=flat-square)
 ![Platform](https://img.shields.io/badge/platform-Windows-2563eb?style=flat-square)
 ![Python](https://img.shields.io/badge/Python-3.12-3776ab?style=flat-square)
-![Build](https://github.com/ATOMNFT/MeshDex/actions/workflows/windows-build.yml/badge.svg?branch=dev)
+![Build](https://github.com/ATOMNFT/MeshDex/actions/workflows/windows-build.yml/badge.svg?branch=main)
 ![License](https://img.shields.io/github/license/ATOMNFT/MeshDex?style=flat-square)
 
-[Features](#features) · [Getting started](#getting-started) · [Roadmap](#roadmap)
+[Download](https://github.com/ATOMNFT/MeshDex/releases/latest) · [Features](#features) · [Getting started](#getting-started) · [Changelog](CHANGELOG.md)
 
 </div>
 
 ## Preview
 
-![MeshDex showing an indexed STL library and interactive model preview](assets/screenshot.webp)
+![MeshDex initial library and interactive viewer](assets/screenshot.webp)
+
+*Original v0.1.0 screenshot; updated gallery and theme screenshots pending.*
 
 ## Features
 
-| Library | 3D viewer |
+| Library | Viewer and appearance |
 | --- | --- |
-| Multiple saved scan locations | Rotate, pan and zoom |
-| Recursive STL indexing | Solid and wireframe modes |
-| Background scanning and cancellation | Reset camera view |
-| Filename and path search | Dimensions and mesh counts |
-| Persistent SQLite index | Malformed STL error handling |
-| Show in Explorer | Open in Slicer |
+| Multiple saved scan locations and background indexing | Interactive STL rotation, pan and zoom |
+| Cached 256 × 256 WebP thumbnails and adjustable grid | Solid and wireframe rendering |
+| Grid and list views, persistent preferences | Reset camera and mesh dimensions/counts |
+| Favorites, multiple tags and recent history | Original Blue, Dark and Light themes |
+| Filename, path and tag search | Open in Slicer and Show in Explorer |
+| Sorting and size/location filters | Malformed STL preview handling |
+| Library statistics and cache management | Scan access and thumbnail rejection diagnostics |
 
-MeshDex indexes files in place. It does not move, rename or delete original models.
+MeshDex indexes files in place. It does not move, rename or delete original models. Library metadata and thumbnail images are stored locally in SQLite.
 
 ## Getting started
 
-Install 64-bit Python 3.12 with the Python launcher, then run:
+Download the Windows x64 ZIP from [GitHub Releases](https://github.com/ATOMNFT/MeshDex/releases), extract the entire archive, and launch MeshDex.exe. Keep its accompanying files together. A SHA-256 checksum is published alongside the ZIP.
+
+To run from source, install 64-bit Python 3.12 with the Python launcher:
 
 ```powershell
-git clone -b dev https://github.com/ATOMNFT/MeshDex.git
+git clone https://github.com/ATOMNFT/MeshDex.git
 cd MeshDex
 .\run.bat
 ```
 
-Add folders, scan your library, select a model and configure your preferred slicer executable. The slicer must accept a model path as a command-line argument.
-
-To build a standalone Windows distribution, run `build.bat`. Keep the entire `dist/MeshDex` directory together. Automated build artifacts are available from successful [Windows build runs](https://github.com/ATOMNFT/MeshDex/actions/workflows/windows-build.yml).
+Add folders, scan your library, select a model and configure your slicer executable. Choose a theme from the top toolbar. The slicer must accept a model path as a command-line argument.
 
 ## Development
 
-Built with Python, PySide6, VTK and SQLite. `main` is for stable releases; `dev` is the permanent development branch. Changes are reviewed via pull requests before release.
+Use the permanent dev branch for development. Build the standalone Windows distribution with build.bat. Regression tests run with:
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
+Version tags on main trigger automated Windows ZIP and checksum publishing. See [Actions](https://github.com/ATOMNFT/MeshDex/actions) and [release preparation](docs/v0.2.0-phase5.md).
+
+## Data and compatibility
+
+Close MeshDex before backing up its local database in %LOCALAPPDATA%\STLVault. The legacy directory and QSettings identifiers are retained for compatibility. Original files remain read-only.
 
 ## Known limitations
 
-STL files do not specify measurement units. Large models may slow the UI. Network scans depend on filesystem availability. Malformed models are rejected, not repaired. The packaged Windows executable requires runtime validation. Existing settings and database identifiers retain the legacy STLVault name for compatibility.
+See [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md).
 
 ## Roadmap
 
 | Version | Planned focus |
 | --- | --- |
 | v0.1.0 | STL library, viewer and slicer integration |
-| v0.2.0 | Thumbnails, grid view, favorites and tags |
+| v0.2.0 | Visual gallery, organization, diagnostics and themes |
 | v0.3.0 | Duplicate detection and folder monitoring |
 | v0.4.0 | Mesh analysis and print history |
 | v0.5.0 | Additional model formats |
@@ -68,6 +81,3 @@ STL files do not specify measurement units. Large models may slow the UI. Networ
 ## License
 
 See [LICENSE](LICENSE).
-
----
-<div align="center">Developed by <a href="https://github.com/ATOMNFT">ATOMNFT</a>.</div>

@@ -214,7 +214,37 @@ def process_one(db, job, renderer=render):
         save(db,job,'ready',image=data)
 
 
-def worker_loop(database):
+def parent_alive(pid):
+    """Check parent liveness on Windows, with an ordinary POSIX fallback."""
+    if pid is None:
+        return True
+    if os.name=='nt':
+        import ctypes
+        from ctypes import wintypes
+        kernel=ctypes.WinDLL('kernel32',use_last_error=True)
+        kernel.OpenProcess.argtypes=[wintypes.DWORD,wintypes.BOOL,wintypes.DWORD]
+        kernel.OpenProcess.restype=wintypes.HANDLE
+        kernel.WaitForSingleObject.argtypes=[wintypes.HANDLE,wintypes.DWORD]
+        kernel.WaitForSingleObject.restype=wintypes.DWORD
+        kernel.CloseHandle.argtypes=[wintypes.HANDLE]
+        kernel.CloseHandle.restype=wintypes.BOOL
+        handle=kernel.OpenProcess(0x00100000,False,pid)
+        if not handle:
+            return ctypes.get_last_error()==5
+        try:
+            return kernel.WaitForSingleObject(handle,0)==258
+        finally:
+            kernel.CloseHandle(handle)
+    try:
+        os.kill(pid,0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def worker_loop(database,parent_pid=None):
     # A dependency failure is a worker failure, not a malformed model.
     try:
         import numpy
@@ -222,7 +252,7 @@ def worker_loop(database):
         if not features.check('webp'):
             raise RuntimeError('Pillow has no WebP support.')
         with closing(sqlite3.connect(database,timeout=3)) as db:
-            while True:
+            while parent_alive(parent_pid):
                 try:
                     job = pending(db)
                     if job:

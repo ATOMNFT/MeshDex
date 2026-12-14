@@ -1,4 +1,4 @@
-"""MeshDex v0.2.0-dev — local, read-only STL library."""
+"""MeshDex v0.2.0 — local, read-only STL library."""
 import os
 import sys
 import sqlite3
@@ -11,11 +11,12 @@ import organization as org
 import diagnostics
 
 # Worker dispatch precedes Qt/VTK imports, including in frozen builds.
-if __name__ == "__main__" and len(sys.argv) == 3 and sys.argv[1] == "--thumbnail-worker":
-    thumbs.worker_loop(sys.argv[2])
+if __name__ == "__main__" and len(sys.argv) == 4 and sys.argv[1] == "--thumbnail-worker":
+    thumbs.worker_loop(sys.argv[2],int(sys.argv[3]))
     sys.exit(0)
 from PySide6.QtCore import Qt, QThread, Signal, QSettings, QTimer, QProcess, QItemSelectionModel
-from PySide6.QtGui import QPixmap
+from PySide6.QtGui import QPixmap, QIcon
+from themes import THEMES, theme_key, apply_theme
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
     QHBoxLayout, QLabel, QPushButton, QFileDialog, QListWidget, QLineEdit,
     QTableWidget, QTableWidgetItem, QHeaderView, QSplitter, QMessageBox,
@@ -28,10 +29,11 @@ from vtkmodules.vtkIOGeometry import vtkSTLReader
 from vtkmodules.vtkInteractionStyle import vtkInteractorStyleTrackballCamera
 import vtkmodules.vtkRenderingOpenGL2
 
-VERSION = '0.2.0-dev'
+VERSION = '0.2.0'
 DATA = Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) / 'STLVault'
 DATA.mkdir(parents=True, exist_ok=True)
 DB = DATA / 'library.sqlite3'
+ICON = Path(__file__).resolve().parent / 'assets' / 'meshdex.ico'
 
 
 def connect():
@@ -120,7 +122,23 @@ class Window(QMainWindow):
         super().__init__(); self.setWindowTitle('MeshDex · v'+VERSION); self.resize(1360,800)
         self.db = connect(); self.settings = QSettings('ATOMNFT','STLVault'); self.worker = None; self.path = None; self.actor = None
         root = QWidget(); self.setCentralWidget(root); layout = QVBoxLayout(root)
-        top = QHBoxLayout(); brand = QLabel('Mesh<span style="color:#70b5ff">Dex</span>'); brand.setStyleSheet('font-size:25px;font-weight:700'); top.addWidget(brand); top.addStretch()
+        self.setWindowIcon(QIcon(str(ICON)))
+        self.theme_name=theme_key(self.settings.value('appearance/theme','blue'))
+        top = QHBoxLayout()
+        self.brand_icon=QLabel()
+        self.brand_icon.setPixmap(QIcon(str(ICON)).pixmap(30,30))
+        top.addWidget(self.brand_icon)
+        self.brand=QLabel()
+        self.brand.setStyleSheet('font-size:25px;font-weight:700')
+        top.addWidget(self.brand)
+        top.addStretch()
+        top.addWidget(QLabel('Theme'))
+        self.theme_box=QComboBox()
+        for key,colors in THEMES.items():
+            self.theme_box.addItem(colors['label'],key)
+        self.theme_box.setCurrentIndex(self.theme_box.findData(self.theme_name))
+        self.theme_box.currentIndexChanged.connect(self.change_theme)
+        top.addWidget(self.theme_box)
         self.configure = QPushButton('Slicer settings'); self.configure.clicked.connect(self.choose_slicer); top.addWidget(self.configure); layout.addLayout(top)
         split = QSplitter(Qt.Orientation.Horizontal); layout.addWidget(split,1)
         left = QWidget(); l = QVBoxLayout(left); self.setup_organization(l); l.addWidget(QLabel('SCAN LOCATIONS')); self.locations = QListWidget(); l.addWidget(self.locations)
@@ -141,8 +159,20 @@ class Window(QMainWindow):
         self.reveal = QPushButton('Show in Explorer'); self.reveal.setEnabled(False); self.reveal.clicked.connect(self.show_file); r.addWidget(self.reveal); split.addWidget(right); split.setSizes([230,540,570])
         self.status = QLabel('Ready'); layout.addWidget(self.status); self.busy = QProgressBar(); self.busy.setRange(0,0); self.busy.hide(); layout.addWidget(self.busy)
         self.setup_thumbnail_engine(m)
+        self.change_theme()
         self.load_locations(); self.restore_library_filters(); self.refresh()
         QTimer.singleShot(0,self.start_thumbnail_worker)
+    def change_theme(self,*_):
+        self.theme_name=theme_key(self.theme_box.currentData())
+        colors=apply_theme(QApplication.instance(),self.theme_name)
+        self.settings.setValue('appearance/theme',self.theme_name)
+        self.brand.setText(f'Mesh<span style="color:{colors["accent"]}">Dex</span>')
+        self.gallery_delegate.colors=colors
+        self.thumb_image.setStyleSheet(f'background:{colors["preview"]};color:#c1ccda;border:1px solid {colors["border"]};border-radius:5px')
+        self.renderer.SetBackground(*colors['viewer'])
+        self.gallery.viewport().update()
+        self.vtk.GetRenderWindow().Render()
+
     def setup_organization(self, layout):
         self.scope = 'all'
         self.scope_value = None
@@ -749,7 +779,7 @@ class Window(QMainWindow):
         self.thumb_error = ''
         self.thumb_paused = False
         self.thumb_pause.setText('Pause thumbnails')
-        args = ['--thumbnail-worker',str(DB)]
+        args = ['--thumbnail-worker',str(DB),str(os.getpid())]
         if not getattr(sys,'frozen',False):
             args.insert(0,str(Path(__file__).resolve()))
         self.thumb_process.start(sys.executable,args)
@@ -986,10 +1016,26 @@ class Window(QMainWindow):
         if self.worker and self.worker.isRunning():
             self.worker.stop.set(); event.ignore(); self.status.setText('Canceling scan; close again when it finishes.'); return
         self.thumb_closing=True; self.thumb_timer.stop(); self.stop_thumbnail_worker()
+        if self.thumb_process.state()!=QProcess.ProcessState.NotRunning:
+            self.thumb_closing=False; self.thumb_timer.start(); event.ignore()
+            self.status.setText('Thumbnail worker is stopping; close again shortly.'); return
+        self.settings.sync()
         self.gallery_cache.clear(); self.gallery_db.close()
         self.vtk.Finalize(); self.db.close(); event.accept()
 
 
-STYLE='''QWidget { background:#141922; color:#e3e9f2; font-size:13px; } QPushButton { background:#252e3c; border:1px solid #38465a; border-radius:6px; padding:8px; } QPushButton:hover { background:#34445a; } QPushButton:disabled { color:#697688; } QPushButton#primary { background:#2368ad; color:white; font-weight:bold; } QLineEdit,QListWidget,QTableWidget { background:#1b2330; border:1px solid #344154; border-radius:5px; padding:5px; selection-background-color:#315c8a; } QListView#gallery { background:#141922; border:1px solid #344154; border-radius:5px; } QPushButton:checked { background:#315c8a; border:1px solid #65b5ff; } QHeaderView::section { background:#252e3c; padding:7px; border:0; } QSplitter::handle { background:#344154; }'''
 if __name__=='__main__':
-    app=QApplication(sys.argv); app.setStyle('Fusion'); app.setStyleSheet(STYLE); window=Window(); window.show(); sys.exit(app.exec())
+    if sys.platform=='win32':
+        import ctypes
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('ATOMNFT.MeshDex')
+        except (AttributeError,OSError):
+            pass
+    app=QApplication(sys.argv)
+    app.setStyle('Fusion')
+    app.setWindowIcon(QIcon(str(ICON)))
+    settings=QSettings('ATOMNFT','STLVault')
+    apply_theme(app,settings.value('appearance/theme','blue'))
+    window=Window()
+    window.show()
+    sys.exit(app.exec())

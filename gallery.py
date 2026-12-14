@@ -10,6 +10,7 @@ from PySide6.QtGui import QColor, QFont, QIcon, QPixmap, QPen, QPainter
 from PySide6.QtWidgets import QStyledItemDelegate, QStyle, QListView
 
 from thumbnail_engine import cached
+from themes import THEMES
 
 MIN_SIZE = 96
 MAX_SIZE = 224
@@ -134,6 +135,7 @@ class CardDelegate(QStyledItemDelegate):
     def __init__(self, cache, size=DEFAULT_SIZE, parent=None):
         super().__init__(parent)
         self.cache = cache
+        self.colors = THEMES['blue']
         self.thumb_size = thumbnail_size(size)
 
     def card_size(self):
@@ -150,16 +152,16 @@ class CardDelegate(QStyledItemDelegate):
             hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
             focused = bool(option.state & QStyle.StateFlag.State_HasFocus)
             rect = option.rect.adjusted(4,4,-4,-4)
-            painter.setPen(QPen(QColor('#65b5ff' if selected else '#344154'),2 if selected else 1))
-            painter.setBrush(QColor('#253b53' if selected else '#253141' if hovered else '#1b2330'))
+            painter.setPen(QPen(QColor(self.colors['accent'] if selected else self.colors['border']),2 if selected else 1))
+            painter.setBrush(QColor(self.colors['card_selected'] if selected else self.colors['card_hover'] if hovered else self.colors['panel']))
             painter.drawRoundedRect(rect,7,7)
             if focused:
-                painter.setPen(QPen(QColor('#91caff'),1,Qt.PenStyle.DotLine))
+                painter.setPen(QPen(QColor(self.colors['focus']),1,Qt.PenStyle.DotLine))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.drawRoundedRect(rect.adjusted(3,3,-3,-3),5,5)
             image_rect = QRect(rect.x()+8,rect.y()+8,self.thumb_size,self.thumb_size)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor('#131821'))
+            painter.setBrush(QColor(self.colors['preview']))
             painter.drawRoundedRect(image_rect,5,5)
             path = index.data(PATH_ROLE)
             status, pix = self.cache.get(path)
@@ -176,8 +178,8 @@ class CardDelegate(QStyledItemDelegate):
                 painter.drawText(image_rect.adjusted(4,4,-4,-4),
                                  Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,text)
             star=self.star_rect(option.rect)
-            painter.setPen(QColor('#efc75e' if index.data(FAVORITE_ROLE) else '#c1ccda'))
-            painter.setBrush(QColor('#202b39'))
+            painter.setPen(QColor(self.colors['star'] if index.data(FAVORITE_ROLE) else self.colors['muted']))
+            painter.setBrush(QColor(self.colors['star_bg']))
             painter.drawRoundedRect(star,5,5)
             star_font=QFont(option.font); star_font.setPointSize(14); painter.setFont(star_font)
             painter.drawText(star,Qt.AlignmentFlag.AlignCenter,'★' if index.data(FAVORITE_ROLE) else '☆')
@@ -187,12 +189,12 @@ class CardDelegate(QStyledItemDelegate):
             font = QFont(option.font)
             font.setBold(True)
             painter.setFont(font)
-            painter.setPen(QColor('#e3e9f2'))
+            painter.setPen(QColor(self.colors['text']))
             name = painter.fontMetrics().elidedText(index.data(Qt.ItemDataRole.DisplayRole),
                                                   Qt.TextElideMode.ElideMiddle,width)
             painter.drawText(name_rect,Qt.AlignmentFlag.AlignVCenter,name)
             painter.setFont(option.font)
-            painter.setPen(QColor('#a0afc2'))
+            painter.setPen(QColor(self.colors['muted']))
             size = index.data(SIZE_ROLE)
             painter.drawText(QRect(x,name_rect.bottom()+1,width,18),
                              Qt.AlignmentFlag.AlignVCenter,f'{size/1048576:.2f} MB')
